@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT Conversation Table of Contents
 // @namespace    https://github.com/TacticalOriental/ChatGPT_Conversation_Table_of_Contents
-// @version      2.1.3
-// @description  Native-style prompt navigation for ChatGPT, with optional typo-tolerant search.
+// @version      3.0.0
+// @description  Native-style prompt navigation for ChatGPT chats and dots, with optional typo-tolerant search.
 // @author       TacticalOriental
 // @license      MIT
 // @match        https://chatgpt.com/*
@@ -42,6 +42,7 @@
     domReconcileDelayMs: 80,
     dataRefreshDelayMs: 900,
     apiPageSizeTurns: 100,
+    dotsPageSizeMessages: 32,
     apiYieldEveryPages: 20,
     requestTimeoutMs: 20_000,
     requestMaxAttempts: 3,
@@ -61,6 +62,11 @@
     userBubble: '[data-user-message-bubble="true"]',
     promptText: '[data-search-result-target]',
     threadScroller: '.thread-scroll-container',
+    dotsTurn: 'article[data-message-id]',
+    dotsUserTurn: 'article.message-row.self[data-message-id]:not([data-dot-message="true"])',
+    dotsPromptText: '[data-content-search-unit-key$=":message"]',
+    dotsScroller: '[data-role="messages-scroll"]',
+    dotsThemeRoot: '.messaging-root',
   });
   const USER_UNIT_SELECTOR = `${SELECTOR.userSearchUnit},${SELECTOR.userContentUnit}`;
 
@@ -135,6 +141,7 @@
     try {
       sessionStorage.setItem(PENDING_NAVIGATION_KEY, JSON.stringify({
         conversationId: context.conversationId,
+        contextKey: context.key,
         messageId,
         expiresAt: Date.now() + 30_000,
       }));
@@ -149,6 +156,23 @@
 
   function routeContext() {
     const parts = location.pathname.split('/').filter(Boolean);
+    if (parts[0] === 'dots') {
+      const thread = parts[1] === 'thread' && parts.length === 3;
+      const rawId = thread ? parts[2] : parts.length === 2 ? parts[1] : '';
+      if (!rawId || ['start', 'home', 'new', 'claim-email', 'approve', 'thread'].includes(rawId)) return null;
+      let id;
+      try { id = decodeURIComponent(rawId); } catch { return null; }
+      if (!/^[a-z0-9_~.-]{12,512}$/i.test(id)) return null;
+      return Object.freeze({
+        surface: 'dots',
+        conversationId: id,
+        dotId: thread ? null : id,
+        threadId: thread ? id : null,
+        projectId: null,
+        ownerId: null,
+        key: `dots:${thread ? 'thread' : 'dot'}:${id}`,
+      });
+    }
     const conversationIndex = parts.lastIndexOf('c');
     const conversationId = conversationIndex >= 0 ? parts[conversationIndex + 1] : '';
 
@@ -163,6 +187,7 @@
     const ownerId = search.get('owner_user_id') ?? search.get('conversation_owner_id');
 
     return Object.freeze({
+      surface: 'chat',
       conversationId,
       projectId,
       ownerId,
@@ -233,6 +258,27 @@
   class ChatGPTRequest {
     constructor() {
       this.token = null;
+    }
+
+    async identity(signal) {
+      let session;
+      try {
+        const data = JSON.parse(document.getElementById('client-bootstrap')?.textContent || 'null');
+        session = data?.session;
+      } catch { /* An absent bootstrap can use the same first-party session read. */ }
+      if (!session?.account?.id || !session?.user?.id) {
+        session = await this.readJson('/api/auth/session', {
+          headers: { Accept: 'application/json' }, signal,
+        });
+      }
+      if (typeof session?.account?.id !== 'string' || typeof session?.user?.id !== 'string') {
+        throw new ConversationDataError('Dots account identity is unavailable');
+      }
+      return {
+        accountId: session.account.id,
+        userId: session.user.id,
+        accountUserId: session.account.structure === 'personal' ? session.user.id : null,
+      };
     }
 
     tokenFromBootstrap() {
@@ -614,7 +660,176 @@
     }
   }
 
+  // Dots uses a room timeline, not the normal conversation/branch schema.
+  // These are read-only endpoints already used by ChatGPT's messaging client.
+  // Never create a room/DM, mark messages read, or subscribe another socket.
+  class DotsSource extends ConversationSource {
+    async resolve(context, signal, state) {
+      const identity = await this.request.identity(signal);
+      throwIfAborted(signal);
+      if ((state.accountId && state.accountId !== identity.accountId)
+        || (state.userId && state.userId !== identity.userId)) {
+        throw new ConversationDataError('Dots account changed during history loading');
+      }
+      state.accountId = identity.accountId;
+      state.userId = identity.userId;
+      const headers = { 'ChatGPT-Account-Id': identity.accountId };
+      if (state.roomId && state.accountUserId) return headers;
+
+      const profilePath = context.dotId
+        ? `/backend-api/tbo/${encodeURIComponent(context.dotId)}`
+        : `/backend-api/tbo/by-thread/${encodeURIComponent(context.threadId)}`;
+      const profile = await this.request.json(profilePath, { headers, signal });
+      throwIfAborted(signal);
+      if (typeof profile?.id !== 'string' || !profile.id
+        || (context.dotId && profile.id !== context.dotId)
+        || typeof profile.messaging_room_id !== 'string' || !profile.messaging_room_id) {
+        throw new ConversationDataError('Dots has no readable existing messaging room');
+      }
+      const room = await this.request.json(
+        `/backend-api/messaging/rooms/${encodeURIComponent(profile.messaging_room_id)}`,
+        { headers, signal },
+      );
+      throwIfAborted(signal);
+      if (room?.id !== profile.messaging_room_id || room.type !== 'DM'
+        || room.app_source !== 'chatgpt:messaging'
+        || (room.aeon_id && room.aeon_id !== profile.id)) {
+        throw new ConversationDataError('Dots room does not match the active dot');
+      }
+      const member = Array.isArray(room.members)
+        ? room.members.find((item) => item.user_id === identity.userId) : null;
+      const accountUserId = identity.accountUserId ?? member?.account_user_id;
+      if (typeof accountUserId !== 'string' || !accountUserId) {
+        // Fail closed rather than confuse another room participant with you.
+        // Rendered .self messages still provide a useful partial DOM index.
+        throw new ConversationDataError('Dots message authorship could not be established');
+      }
+      state.roomId = room.id;
+      state.accountUserId = accountUserId;
+      return headers;
+    }
+
+    unwrap(payload) {
+      if (!Array.isArray(payload?.items)
+        || (payload.prev_cursor != null && (typeof payload.prev_cursor !== 'string' || !payload.prev_cursor))) {
+        throw new ConversationDataError('Unsupported dots history data');
+      }
+      for (const message of payload.items) {
+        const content = message?.content;
+        if (!message || typeof message.id !== 'string' || !message.id
+          || (!message.deleted_at && !Array.isArray(message.raw_messages)
+            && (!content || typeof content !== 'object' || Array.isArray(content)))) {
+          throw new ConversationDataError('Unsupported dots message record');
+        }
+      }
+      return payload;
+    }
+
+    prompt(message, accountUserId) {
+      // The native client discriminates human records by account_user_id;
+      // raw_messages belongs to dot/tool output, even if an inner role is user.
+      if (message.account_user_id !== accountUserId || Array.isArray(message.raw_messages)
+        || message.deleted_at || message.is_task_update || message.isTaskUpdate) return null;
+      const external = message.external_message_metadata ?? message.external_source;
+      if (external?.direction === 'to_user') return null;
+      const text = typeof message.content?.text === 'string' ? normalizeText(message.content.text) : '';
+      if (!text) return null;
+      const created = Date.parse(message.created_at);
+      return Object.freeze({ id: message.id, text, createTime: Number.isFinite(created) ? created / 1000 : null });
+    }
+
+    snapshot(state) {
+      const result = super.snapshot(state);
+      if (state.complete) {
+        // Cache the section lookup once per complete read. It lets the active
+        // indicator follow assistant-only mounted windows between your prompts.
+        if (!state.sections) {
+          state.sections = new Map();
+          let promptId = null;
+          for (const [id, userPromptId] of state.timeline) {
+            if (userPromptId) promptId = userPromptId;
+            if (promptId) state.sections.set(id, promptId);
+          }
+        }
+        result.sections = state.sections;
+      }
+      return result;
+    }
+
+    async load(context, signal, onProgress, checkpoint = null) {
+      const state = checkpoint ?? {
+        key: context.key, mode: 'dots', accountId: null, userId: null, roomId: null, accountUserId: null,
+        cursor: null, usedCursors: new Set(), seenMessageIds: new Set(),
+        items: [], timeline: [], pages: 0, complete: false,
+      };
+      if (state.key !== context.key || state.mode !== 'dots') {
+        throw new ConversationDataError('Dots history checkpoint mismatch');
+      }
+      try {
+        const headers = await this.resolve(context, signal, state);
+        while (!state.complete) {
+          throwIfAborted(signal);
+          const before = state.cursor;
+          const query = new URLSearchParams({ limit: String(CONFIG.dotsPageSizeMessages) });
+          if (before) query.set('before', before);
+          const raw = await this.request.json(
+            `/backend-api/messaging/rooms/${encodeURIComponent(state.roomId)}/messages?${query}`,
+            { headers, signal },
+          );
+          throwIfAborted(signal);
+          const page = this.unwrap(raw);
+          // Like the host, fall back to the oldest returned ID when the cursor
+          // is null/absent. Only an empty page without a cursor proves the
+          // beginning; short, assistant-only and cursor-bearing empty pages
+          // must continue to the preceding page.
+          const next = page.prev_cursor ?? page.items[0]?.id ?? null;
+          if (next && (next === before || state.usedCursors.has(next))) {
+            throw new ConversationDataError('Dots history pagination did not advance');
+          }
+          const records = [];
+          const ids = new Set();
+          for (const message of page.items) {
+            if (!state.seenMessageIds.has(message.id) && !ids.has(message.id)) records.push(message);
+            ids.add(message.id);
+          }
+          if (state.pages && next && page.items.length && !records.length) {
+            throw new ConversationDataError('Dots history returned no new messages');
+          }
+          const prompts = [];
+          const timeline = [];
+          for (const message of records) {
+            const prompt = this.prompt(message, state.accountUserId);
+            if (prompt) prompts.push(prompt);
+            timeline.push([message.id, prompt?.id ?? null]);
+          }
+          if (before) state.usedCursors.add(before);
+          ids.forEach((id) => state.seenMessageIds.add(id));
+          state.items = prompts.concat(state.items);
+          state.timeline = timeline.concat(state.timeline);
+          state.cursor = next;
+          state.pages += 1;
+          state.complete = !next;
+          if (prompts.length || state.pages === 1 || state.complete) onProgress?.(this.snapshot(state));
+          if (!state.complete && state.pages % CONFIG.apiYieldEveryPages === 0) {
+            await cancellableDelay(0, signal);
+          }
+        }
+        return this.snapshot(state);
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw new ConversationLoadError(error, state);
+      }
+    }
+  }
+
   const DomTurns = {
+    turnSelector: SELECTOR.turn,
+    userSelector: USER_UNIT_SELECTOR,
+
+    id(turn) { return turn?.getAttribute('data-turn-key') ?? null; },
+
+    themeRoot() { return null; },
+
     all() {
       // ChatGPT retains hidden copies of recently visited routes. Their turn
       // keys and text still exist, but their geometry is zero and must never
@@ -624,7 +839,7 @@
     },
 
     find(messageId) {
-      return this.all().find((turn) => turn.getAttribute('data-turn-key') === messageId) ?? null;
+      return this.all().find((turn) => this.id(turn) === messageId) ?? null;
     },
 
     promptText(userUnit) {
@@ -662,7 +877,7 @@
     },
 
     signature() {
-      return this.all().map((turn) => turn.getAttribute('data-turn-key') ?? '').join('|');
+      return this.all().map((turn) => this.id(turn) ?? '').join('|');
     },
 
     scroller(turn = null) {
@@ -689,7 +904,7 @@
       const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
       const behavior = reducedMotion ? 'auto' : 'smooth';
       const scroller = this.scroller(turn);
-      const target = turn.querySelector(USER_UNIT_SELECTOR) ?? turn;
+      const target = this.target(turn);
       const rect = target.getBoundingClientRect();
 
       if (scroller && scroller !== document.scrollingElement) {
@@ -702,6 +917,48 @@
       }
       return true;
     },
+
+    target(turn) { return turn.querySelector(USER_UNIT_SELECTOR) ?? turn; },
+  };
+
+  const DotsDomTurns = {
+    ...DomTurns,
+    turnSelector: SELECTOR.dotsTurn,
+    userSelector: SELECTOR.dotsUserTurn,
+
+    id(turn) { return turn?.getAttribute('data-message-id') ?? null; },
+
+    scroller() {
+      return Array.from(document.querySelectorAll(SELECTOR.dotsScroller))
+        .find((node) => node.clientHeight > 0 && node.getClientRects().length) ?? null;
+    },
+
+    all() {
+      const root = this.scroller();
+      // data-message-id also exists on nested bodies. Articles alone are turns.
+      return root ? Array.from(root.querySelectorAll(SELECTOR.dotsTurn))
+        .filter((turn) => turn.getClientRects().length > 0) : [];
+    },
+
+    prompts() {
+      const result = [];
+      const seen = new Set();
+      for (const turn of this.all()) {
+        if (!turn.matches(SELECTOR.dotsUserTurn)) continue;
+        const id = this.id(turn);
+        if (!id || seen.has(id)) continue;
+        const text = normalizeText(Array.from(turn.querySelectorAll(SELECTOR.dotsPromptText))
+          .map((node) => node.innerText).join(' '));
+        if (!text) continue;
+        seen.add(id);
+        result.push(Object.freeze({ id, text, createTime: null }));
+      }
+      return result;
+    },
+
+    target(turn) { return turn; },
+
+    themeRoot() { return this.scroller()?.closest(SELECTOR.dotsThemeRoot) ?? null; },
   };
 
   function mergeRenderedPrompts(sourceItems, renderedItems) {
@@ -1214,6 +1471,37 @@
       this.shadow.append(this.dock);
       this.bindEvents();
       document.fonts?.addEventListener('loadingdone', this.onFontsReady);
+    }
+
+    setSurface(root) {
+      if (this.themeRoot === root) return;
+      this.themeObserver?.disconnect();
+      this.themeObserver = null;
+      this.themeRoot = root;
+      const tokens = {
+        '--color-text-primary': '--color-text-primary',
+        '--color-text-secondary': '--color-text-secondary',
+        '--color-text-tertiary': '--color-text-tertiary',
+        '--color-surface-elevated-secondary': '--color-background-secondary',
+        '--color-token-main-surface-primary': '--color-background-primary',
+      };
+      for (const name of Object.keys(tokens)) this.host.style.removeProperty(name);
+      if (!root) return;
+      const update = () => {
+        const style = getComputedStyle(root);
+        for (const [name, source] of Object.entries(tokens)) {
+          const value = style.getPropertyValue(source).trim();
+          if (value) this.host.style.setProperty(name, value);
+          else this.host.style.removeProperty(name);
+        }
+      };
+      update();
+      // Dots themes are scoped below body. Copy only the five used tokens to
+      // our own host; observe theme attributes, not message/token mutations.
+      this.themeObserver = new MutationObserver(update);
+      const options = { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] };
+      this.themeObserver.observe(root, options);
+      if (root !== document.documentElement) this.themeObserver.observe(document.documentElement, options);
     }
 
     searchIcon(clear = false) {
@@ -2331,6 +2619,9 @@
     }
 
     destroy() {
+      this.themeObserver?.disconnect();
+      this.themeObserver = null;
+      this.themeRoot = null;
       this.destroyed = true;
       this.cancelSearchRetraction();
       this.searchSessionStarted = false;
@@ -2351,6 +2642,8 @@
   class ActiveTurnTracker {
     constructor(onActive) {
       this.onActive = onActive;
+      this.dom = DomTurns;
+      this.sections = null;
       this.observer = null;
       this.nodes = [];
       this.scroller = null;
@@ -2374,17 +2667,26 @@
       this.scroller = null;
       this.reverseScroller = false;
       this.nodes = [];
+      this.sections = null;
       cancelAnimationFrame(this.frame);
       this.frame = 0;
     }
 
-    sync(validIds) {
+    sectionId(node) {
+      const id = this.dom.id(node);
+      return this.sections?.get(id) ?? id;
+    }
+
+    sync(validIds, dom = DomTurns, sections = null) {
       this.disconnect();
+      this.dom = dom;
+      this.sections = sections;
       if (!validIds.size) return;
 
-      this.nodes = DomTurns.all().filter((node) => validIds.has(node.getAttribute('data-turn-key')));
+      this.nodes = dom.all().filter((node) => validIds.has(this.sectionId(node)));
       if (!this.nodes.length) return;
-      this.scroller = DomTurns.scroller(this.nodes[0]);
+      this.scroller = dom.scroller(this.nodes[0]);
+      if (!this.scroller) return;
       this.reverseScroller = getComputedStyle(this.scroller).flexDirection === 'column-reverse';
       const root = this.scroller === document.scrollingElement ? null : this.scroller;
       if ('IntersectionObserver' in window) {
@@ -2413,7 +2715,7 @@
         // Its user prompt can remain below the top anchor even at the bottom.
         const newest = this.nodes.at(-1);
         if (newest?.isConnected === false || !this.scroller.contains(newest)) return;
-        const id = newest?.getAttribute('data-turn-key');
+        const id = this.sectionId(newest);
         if (id) this.onActive(id);
         return;
       }
@@ -2436,7 +2738,7 @@
       const node = this.nodes[Math.max(0, low - 1)];
       if (node?.isConnected === false) return;
       if (this.scroller?.contains && !this.scroller.contains(node)) return;
-      const id = node?.getAttribute('data-turn-key');
+      const id = this.sectionId(node);
       if (id) this.onActive(id);
     }
   }
@@ -2466,11 +2768,13 @@
     constructor() {
       this.request = new ChatGPTRequest();
       this.source = new ConversationSource(this.request);
+      this.dotsSource = new DotsSource(this.request);
       this.cache = new PromptCache(CONFIG.cacheConversationLimit);
       this.view = new TocView((id) => this.navigate(id), () => this.recoverData());
       this.activeTracker = new ActiveTurnTracker((id) => this.view.setActive(id));
       this.context = null;
       this.sourceItems = [];
+      this.sections = null;
       this.items = [];
       this.loadController = null;
       this.loadSequence = 0;
@@ -2499,6 +2803,13 @@
       };
     }
 
+    get dom() { return this.context?.surface === 'dots' ? DotsDomTurns : DomTurns; }
+
+    matchesPending(pending) {
+      return pending?.conversationId === this.context?.conversationId
+        && (!pending.contextKey || pending.contextKey === this.context?.key);
+    }
+
     start() {
       if (this.started || this.destroyed) return;
       this.started = true;
@@ -2521,6 +2832,8 @@
           'data-chatgpt-search-unit-key',
           'data-content-search-unit-key',
           'data-chatgpt-search-message-ids',
+          'data-message-id',
+          'data-dot-message',
         ],
       });
 
@@ -2533,7 +2846,7 @@
       const next = routeContext();
       if (next?.key === this.context?.key) return;
 
-      const previousSignature = DomTurns.signature();
+      const previousSignature = this.dom.signature();
       this.loadController?.abort();
       this.loadController = null;
       this.loadSequence += 1;
@@ -2545,6 +2858,7 @@
       this.activeTracker.disconnect();
       this.context = next;
       this.sourceItems = [];
+      this.sections = null;
       this.items = [];
       this.loadState = 'idle';
       this.hasCompleteIndex = false;
@@ -2552,13 +2866,14 @@
       this.loadError = null;
       this.retryAvailableAt = 0;
       this.view.clear();
+      this.view.setSurface(null);
       this.view.setStatus('idle');
 
       if (!next) return;
 
       if (
         this.pendingNavigation
-        && this.pendingNavigation.conversationId !== next.conversationId
+        && !this.matchesPending(this.pendingNavigation)
       ) {
         this.pendingNavigation = null;
         forgetPendingNavigation();
@@ -2580,14 +2895,16 @@
     onMutations(records) {
       if (this.destroyed) return;
       if (location.href !== this.lastHref) this.routeSoon();
+      const userSelector = this.dom.userSelector;
+      const turnSelector = this.dom.turnSelector;
 
       let relevant = false;
       for (const record of records) {
         if (record.type === 'attributes') {
           const target = /** @type {Element} */ (record.target);
           if (
-            target.matches?.(`${SELECTOR.turn},${USER_UNIT_SELECTOR}`)
-            || target.closest?.(USER_UNIT_SELECTOR)
+            target.matches?.(`${turnSelector},${userSelector}`)
+            || target.closest?.(userSelector)
           ) {
             relevant = true;
             break;
@@ -2596,14 +2913,14 @@
         }
 
         if (record.type === 'characterData') {
-          if (record.target.parentElement?.closest(USER_UNIT_SELECTOR)) {
+          if (record.target.parentElement?.closest(userSelector)) {
             relevant = true;
             break;
           }
           continue;
         }
 
-        if (record.target instanceof Element && record.target.closest(USER_UNIT_SELECTOR)) {
+        if (record.target instanceof Element && record.target.closest(userSelector)) {
           relevant = true;
           break;
         }
@@ -2613,8 +2930,8 @@
           if (node.nodeType !== Node.ELEMENT_NODE) continue;
           const element = /** @type {Element} */ (node);
           if (
-            element.matches?.(`${SELECTOR.turn},${USER_UNIT_SELECTOR}`)
-            || element.querySelector?.(`${SELECTOR.turn},${USER_UNIT_SELECTOR}`)
+            element.matches?.(`${turnSelector},${userSelector}`)
+            || element.querySelector?.(`${turnSelector},${userSelector}`)
           ) {
             relevant = true;
             break;
@@ -2633,7 +2950,7 @@
 
     reconcileDom() {
       if (this.destroyed || !this.context) return;
-      const signature = DomTurns.signature();
+      const signature = this.dom.signature();
       if (!this.domReady) {
         if (signature === this.staleDomSignature) return;
         this.domReady = true;
@@ -2643,16 +2960,17 @@
     }
 
     renderCurrent() {
-      const rendered = this.domReady ? DomTurns.prompts() : [];
+      const rendered = this.domReady ? this.dom.prompts() : [];
+      this.view.setSurface(this.dom.themeRoot());
       this.items = mergeRenderedPrompts(this.sourceItems, rendered);
       this.view.render(this.items);
       this.view.setStatus(this.loadState);
-      this.activeTracker.sync(new Set(this.items.map((item) => item.id)));
+      this.activeTracker.sync(new Set(this.items.map((item) => item.id)), this.dom, this.sections);
       this.finishPendingNavigation();
       return rendered;
     }
 
-    maybeRefreshData(rendered = DomTurns.prompts()) {
+    maybeRefreshData(rendered = this.dom.prompts()) {
       if (this.destroyed || !this.context || this.loadController) return;
       // Exhausted reads recover on explicit interaction/connectivity events,
       // not on every host mutation. This prevents token streams/re-renders
@@ -2687,13 +3005,13 @@
 
     finishPendingNavigation() {
       const pending = this.pendingNavigation;
-      if (!pending || pending.conversationId !== this.context?.conversationId) return;
+      if (!pending || !this.matchesPending(pending)) return;
       if (pending.expiresAt <= Date.now()) {
         this.pendingNavigation = null;
         forgetPendingNavigation();
         return;
       }
-      if (!DomTurns.find(pending.messageId)) return;
+      if (!this.dom.find(pending.messageId)) return;
 
       this.pendingNavigation = null;
       forgetPendingNavigation();
@@ -2701,8 +3019,8 @@
       cancelAnimationFrame(this.navigationFrame);
       this.navigationFrame = requestAnimationFrame(() => {
         this.navigationFrame = 0;
-        if (!this.destroyed && pending.conversationId === this.context?.conversationId) {
-          DomTurns.scrollTo(pending.messageId);
+        if (!this.destroyed && this.matchesPending(pending)) {
+          this.dom.scrollTo(pending.messageId);
         }
       });
     }
@@ -2726,9 +3044,11 @@
       this.view.setStatus(this.loadState);
 
       try {
-        const result = await this.source.load(context, controller.signal, (progress) => {
+        const source = context.surface === 'dots' ? this.dotsSource : this.source;
+        const result = await source.load(context, controller.signal, (progress) => {
           if (!stillCurrent()) return;
           this.checkpoint = progress.checkpoint;
+          if (progress.sections) this.sections = progress.sections;
           // During a fresh read, do not replace a previously complete cache
           // with its recent page. Publish every useful validated older page
           // on first load; publish the replacement atomically when complete.
@@ -2740,6 +3060,7 @@
         }, this.checkpoint);
         if (!stillCurrent()) return;
         this.sourceItems = result.items;
+        this.sections = result.sections ?? null;
         this.checkpoint = result.checkpoint;
         this.loadState = result.status;
         if (result.status === 'complete') {
@@ -2768,12 +3089,12 @@
     navigate(messageId) {
       if (this.destroyed) return;
       this.view.setActive(messageId);
-      if (DomTurns.scrollTo(messageId)) return;
+      if (this.dom.scrollTo(messageId)) return;
 
-      // ChatGPT's own route loader accepts this parameter, loads the page that
-      // contains the message, scrolls to it, and then canonicalizes the URL.
+      // Let the active surface's native loader mount the window containing
+      // an unmounted message, using its own target parameter. No traversal.
       const url = new URL(location.href);
-      url.searchParams.set('message', messageId);
+      url.searchParams.set(this.context?.surface === 'dots' ? 'message_id' : 'message', messageId);
       if (this.context) rememberPendingNavigation(this.context, messageId);
       location.assign(url.href);
     }
@@ -2800,6 +3121,7 @@
       this.cache.map.clear();
       this.items = [];
       this.sourceItems = [];
+      this.sections = null;
       this.checkpoint = null;
       this.context = null;
       this.request.token = null;
